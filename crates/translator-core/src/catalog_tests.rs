@@ -1537,6 +1537,17 @@ fn zip_extracting_into_the_install_root_keeps_its_root_dir() {
     assert_eq!(archive.extract_to, "");
     assert_eq!(archive.root_dir, "adblock");
     assert_eq!(archive.install_dir(), "adblock");
+    let plan = crate::catalog::DownloadPlan {
+        tasks: vec![crate::catalog::DownloadTask {
+            pack_id: "support-x".into(),
+            install_path: "adblock/l.zip".into(),
+            url: "u".into(),
+            size_bytes: 1,
+            install: crate::catalog::TaskInstall::Zip { archive },
+        }],
+        ..Default::default()
+    };
+    assert!(crate::catalog::validate_download_plan_paths(&plan).is_ok());
 }
 
 #[test]
@@ -1892,4 +1903,31 @@ fn voice_picker_counts_each_pack_speakers() {
     assert_eq!(es[0].voices[0].display_name, "Kokoro");
     let ja = crate::catalog::tts_voice_picker_regions(&snapshot, &LanguageCode::from("ja"));
     assert_eq!(ja[0].voices[0].speaker_count, 1);
+}
+
+#[test]
+fn mutation_paths_reject_escapes_before_marker_write() {
+    use crate::catalog::{InstallMarker, validate_relative_path, write_install_marker};
+    for path in [
+        "",
+        "../outside",
+        "/absolute",
+        "a/../outside",
+        "a//b",
+        "a\\b",
+        "C:/outside",
+    ] {
+        assert!(validate_relative_path(path).is_err(), "{path:?}");
+        let marker = InstallMarker {
+            path: path.into(),
+            version: 1,
+        };
+        assert_eq!(
+            write_install_marker(std::path::Path::new("."), &marker)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+    assert!(validate_relative_path("bin/model").is_ok());
 }

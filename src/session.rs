@@ -170,36 +170,50 @@ impl TranslatorSession {
     }
 
     pub fn apply_delete_plan(&self, plan: &DeletePlan) {
+        if crate::catalog::validate_delete_plan_paths(plan).is_err() {
+            return;
+        }
+        #[cfg(not(unix))]
         use std::collections::HashSet;
         use std::path::Path;
 
         let base_dir = self.snapshot().base_dir.clone();
         let base = Path::new(&base_dir);
 
-        let mut files = plan
-            .file_paths
-            .iter()
-            .map(|path| base.join(path))
-            .collect::<Vec<_>>();
-        files.sort();
-        files.dedup();
-        for file in files {
-            let _ = std::fs::remove_file(file);
-        }
-
-        let mut directories = plan
-            .directory_paths
-            .iter()
-            .map(|path| base.join(path))
-            .collect::<Vec<_>>();
-        directories.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
-        let mut seen = HashSet::new();
-        for directory in directories {
-            if seen.insert(directory.clone()) {
-                let _ = std::fs::remove_dir_all(directory);
+        #[cfg(unix)]
+        {
+            let Ok(root) = crate::catalog::ContainedDir::open(base) else {
+                return;
+            };
+            if apply_delete_in(&root, plan).is_err() {
+                return;
             }
         }
-
+        #[cfg(not(unix))]
+        {
+            let mut files = plan
+                .file_paths
+                .iter()
+                .map(|path| base.join(path))
+                .collect::<Vec<_>>();
+            files.sort();
+            files.dedup();
+            for file in files {
+                let _ = std::fs::remove_file(file);
+            }
+            let mut directories = plan
+                .directory_paths
+                .iter()
+                .map(|path| base.join(path))
+                .collect::<Vec<_>>();
+            directories.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+            let mut seen = HashSet::new();
+            for directory in directories {
+                if seen.insert(directory.clone()) {
+                    let _ = std::fs::remove_dir_all(directory);
+                }
+            }
+        }
         self.refresh_snapshot();
     }
 
@@ -218,8 +232,30 @@ impl TranslatorSession {
     /// because the MNN converter and slimt's sentencepiece vendor incompatible
     /// protobufs that cannot coexist in one binary.
     pub fn discard_migration(&self, jobs: &[MigrationJob]) {
+        if jobs.iter().any(|job| {
+            crate::catalog::validate_mutation_path(&job.entry.onnx).is_err()
+                || crate::catalog::validate_mutation_path(&job.entry.mnn).is_err()
+        }) {
+            return;
+        }
         let base_dir = self.snapshot().base_dir.clone();
         let base = std::path::Path::new(&base_dir);
+        #[cfg(unix)]
+        {
+            let Ok(root) = crate::catalog::ContainedDir::open(base) else {
+                return;
+            };
+            if jobs
+                .iter()
+                .any(|job| root.check_parent(&job.entry.onnx).is_err())
+            {
+                return;
+            }
+            for job in jobs {
+                let _ = root.remove_file(&job.entry.onnx);
+            }
+        }
+        #[cfg(not(unix))]
         for job in jobs {
             let _ = std::fs::remove_file(base.join(&job.entry.onnx));
         }
@@ -584,6 +620,12 @@ impl TranslatorSession {
         Installation::begin(std::path::Path::new(&self.snapshot().base_dir), plan)
     }
 
+    /// Begin in an owned root; callers must also control its ancestor namespace.
+    /// The existing begin_install remains the legacy path adapter.
+    pub fn begin_private_install(&self, plan: DownloadPlan) -> Result<Installation, InstallError> {
+        Installation::begin_private(std::path::Path::new(&self.snapshot().base_dir), plan)
+    }
+
     pub fn commit_install(&self, installation: &Installation) -> Result<(), InstallError> {
         let current = std::path::PathBuf::from(&self.snapshot().base_dir);
         if installation.install_root() != current {
@@ -592,7 +634,28 @@ impl TranslatorSession {
                 current: current.display().to_string(),
             });
         }
+        #[cfg(unix)]
+        {
+            installation.check_root_identity(&current)?;
+            preflight_delete_in(installation.root_handle(), installation.delete_after()).map_err(
+                |e| InstallError::Io {
+                    path: current.display().to_string(),
+                    reason: e.to_string(),
+                },
+            )?;
+        }
         installation.move_into_place()?;
+        #[cfg(unix)]
+        {
+            apply_delete_in(installation.root_handle(), installation.delete_after()).map_err(
+                |e| InstallError::Io {
+                    path: current.display().to_string(),
+                    reason: e.to_string(),
+                },
+            )?;
+            self.refresh_snapshot();
+        }
+        #[cfg(not(unix))]
         self.apply_delete_plan(installation.delete_after());
         Ok(())
     }
@@ -999,4 +1062,37 @@ pub fn parse_selected_catalog(
     parse_and_validate_catalog(preferred)
         .ok()
         .or_else(|| fallback.and_then(|json| parse_and_validate_catalog(json).ok()))
+}
+
+#[cfg(unix)]
+fn preflight_delete_in(
+    root: &crate::catalog::ContainedDir,
+    plan: &DeletePlan,
+) -> std::io::Result<()> {
+    crate::catalog::validate_delete_plan_paths(plan)?;
+    for path in plan.file_paths.iter().chain(&plan.directory_paths) {
+        root.check_parent(path)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn apply_delete_in(root: &crate::catalog::ContainedDir, plan: &DeletePlan) -> std::io::Result<()> {
+    preflight_delete_in(root, plan)?;
+    let mut files = plan.file_paths.clone();
+    files.sort();
+    files.dedup();
+    for file in files {
+        let _ = root.remove_file(&file);
+    }
+    let mut directories = plan.directory_paths.clone();
+    directories
+        .sort_by_key(|path| std::cmp::Reverse(std::path::Path::new(path).components().count()));
+    let mut seen = std::collections::HashSet::new();
+    for dir in directories {
+        if seen.insert(dir.clone()) {
+            let _ = root.remove_directory(&dir);
+        }
+    }
+    Ok(())
 }

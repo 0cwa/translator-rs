@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::catalog::{DeletePlan, DownloadPlan, DownloadTask, TaskInstall, write_install_marker};
+use crate::catalog::{CheckedDownloadPlan, DeletePlan, DownloadPlan, DownloadTask, TaskInstall};
 
 const STAGING_DIR: &str = ".staging";
 
@@ -91,16 +91,90 @@ fn io_error(path: &Path, error: std::io::Error) -> InstallError {
 pub struct Installation {
     install_root: PathBuf,
     staging_root: PathBuf,
-    plan: DownloadPlan,
+    #[cfg(unix)]
+    root_handle: crate::catalog::ContainedDir,
+    #[cfg(unix)]
+    staging_handle: crate::catalog::ContainedDir,
+    #[cfg(unix)]
+    staging_relative: String,
+    plan: CheckedDownloadPlan,
     staged: Mutex<BTreeSet<String>>,
 }
 
 impl Installation {
     pub(crate) fn begin(install_root: &Path, plan: DownloadPlan) -> Result<Self, InstallError> {
+        Self::begin_with_policy(install_root, plan, false)
+    }
+
+    /// Requires a pre-existing owned root and a caller-controlled ancestor namespace.
+    pub(crate) fn begin_private(
+        install_root: &Path,
+        plan: DownloadPlan,
+    ) -> Result<Self, InstallError> {
+        Self::begin_with_policy(install_root, plan, true)
+    }
+
+    fn begin_with_policy(
+        install_root: &Path,
+        plan: DownloadPlan,
+        private: bool,
+    ) -> Result<Self, InstallError> {
+        let plan = CheckedDownloadPlan::new(plan).map_err(|e| io_error(install_root, e))?;
+        #[cfg(not(unix))]
+        if private {
+            return Err(io_error(
+                install_root,
+                std::io::Error::new(
+                    ErrorKind::Unsupported,
+                    "private storage ownership checks unavailable",
+                ),
+            ));
+        }
+        #[cfg(unix)]
+        let (root_handle, staging_handle, staging_relative, staging_root) = {
+            if !private {
+                fs::create_dir_all(install_root).map_err(|e| io_error(install_root, e))?;
+            }
+            let root = crate::catalog::ContainedDir::open(install_root)
+                .map_err(|e| io_error(install_root, e))?;
+            if private {
+                root.require_private_owner()
+                    .map_err(|e| io_error(install_root, e))?;
+            }
+            root.ensure_dir(STAGING_DIR)
+                .map_err(|e| io_error(install_root, e))?;
+            if private {
+                root.open_child(STAGING_DIR)
+                    .and_then(|dir| dir.require_private_owner())
+                    .map_err(|e| io_error(install_root, e))?;
+            }
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let mut n = 0u32;
+            loop {
+                let relative = format!("{STAGING_DIR}/{}-{stamp}-{n}", std::process::id());
+                match root.create_dir(&relative) {
+                    Ok(stage) => {
+                        break (root, stage, relative.clone(), install_root.join(relative));
+                    }
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => n += 1,
+                    Err(e) => return Err(io_error(install_root, e)),
+                }
+            }
+        };
+        #[cfg(not(unix))]
         let staging_root = create_unique_dir(&install_root.join(STAGING_DIR))?;
         Ok(Self {
             install_root: install_root.to_path_buf(),
             staging_root,
+            #[cfg(unix)]
+            root_handle,
+            #[cfg(unix)]
+            staging_handle,
+            #[cfg(unix)]
+            staging_relative,
             plan,
             staged: Mutex::new(BTreeSet::new()),
         })
@@ -110,13 +184,40 @@ impl Installation {
         &self.install_root
     }
 
+    #[cfg(unix)]
+    pub(crate) fn root_handle(&self) -> &crate::catalog::ContainedDir {
+        &self.root_handle
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn check_root_identity(&self, current: &Path) -> Result<(), InstallError> {
+        let current_handle =
+            crate::catalog::ContainedDir::open(current).map_err(|e| io_error(current, e))?;
+        if !self
+            .root_handle
+            .same_directory(&current_handle)
+            .map_err(|e| io_error(current, e))?
+        {
+            return Err(InstallError::InstallRootChanged {
+                staged_for: self.install_root.display().to_string(),
+                current: current.display().to_string(),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn delete_after(&self) -> &DeletePlan {
-        &self.plan.delete_after
+        &self.plan.plan().delete_after
     }
 
     pub fn stage_target(&self, task: &DownloadTask) -> Result<StageTarget, InstallError> {
         let task = self.planned(&task.install_path)?;
         let file = self.staged_file(&task.install_path);
+        #[cfg(unix)]
+        self.staging_handle
+            .parent(&format!("files/{}", task.install_path), true)
+            .map_err(|e| io_error(&file, e))?;
+        #[cfg(not(unix))]
         create_parent_dir(&file)?;
         let path = file.display().to_string();
         let target = match &task.install {
@@ -130,6 +231,11 @@ impl Installation {
             },
             TaskInstall::Zip { .. } => {
                 let unpack_dir = self.unpack_dir(&task.install_path);
+                #[cfg(unix)]
+                self.staging_handle
+                    .ensure_dir(&format!("unpacked/{}", task.install_path))
+                    .map_err(|e| io_error(&unpack_dir, e))?;
+                #[cfg(not(unix))]
                 fs::create_dir_all(&unpack_dir).map_err(|e| io_error(&unpack_dir, e))?;
                 StageTarget::Zip {
                     archive_path: path,
@@ -166,10 +272,186 @@ impl Installation {
     // espeak data directory). Staged plain files move after the archives, and
     // markers go last, so an archive only reads as installed once every file
     // is in place.
+    #[cfg(unix)]
     pub(crate) fn move_into_place(&self) -> Result<(), InstallError> {
         let staged = std::mem::take(&mut *self.staged.lock().expect("staged set lock poisoned"));
         let tasks = self
             .plan
+            .plan()
+            .tasks
+            .iter()
+            .filter(|task| staged.contains(&task.install_path))
+            .collect::<Vec<_>>();
+
+        #[cfg(unix)]
+        let destination = &self.root_handle;
+        #[cfg(unix)]
+        let source = &self.staging_handle;
+
+        // Validate every staged object before publishing any of them.
+        for task in &tasks {
+            let path = format!("files/{}", task.install_path);
+            source
+                .require_type(&path, false)
+                .map_err(|e| io_error(&self.staging_root, e))?;
+            source
+                .validate_tree(&path)
+                .map_err(|e| io_error(&self.staging_root, e))?;
+            if let TaskInstall::Zip { archive } = &task.install {
+                let path = format!("unpacked/{}/{}", task.install_path, archive.root_dir);
+                source
+                    .require_type(&path, true)
+                    .map_err(|e| io_error(&self.staging_root, e))?;
+                source
+                    .validate_tree(&path)
+                    .map_err(|e| io_error(&self.staging_root, e))?;
+            }
+        }
+
+        // Freeze the concrete archive entries before checking or publishing anything.
+        let mut outputs: Vec<(String, String, bool, usize)> = Vec::new();
+        let mut markers = Vec::new();
+        for (owner, task) in tasks.iter().enumerate() {
+            if let TaskInstall::Zip { archive } = &task.install {
+                let source_relative =
+                    format!("unpacked/{}/{}", task.install_path, archive.root_dir);
+                for name in source
+                    .entries(&source_relative)
+                    .map_err(|e| io_error(&self.staging_root, e))?
+                {
+                    outputs.push((
+                        format!("{source_relative}/{name}"),
+                        format!("{}/{name}", archive.install_dir()),
+                        true,
+                        owner,
+                    ));
+                }
+                markers.push((archive.marker.clone(), owner));
+            }
+            if !matches!(&task.install, TaskInstall::Zip { archive } if archive.delete_after_extract)
+            {
+                outputs.push((
+                    format!("files/{}", task.install_path),
+                    task.install_path.clone(),
+                    false,
+                    owner,
+                ));
+            }
+        }
+        fn overlaps(a: &str, b: &str) -> bool {
+            a == b
+                || a.strip_prefix(b).is_some_and(|tail| tail.starts_with('/'))
+                || b.strip_prefix(a).is_some_and(|tail| tail.starts_with('/'))
+        }
+        let conflict = || {
+            io_error(
+                &self.install_root,
+                std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "conflicting installation destinations",
+                ),
+            )
+        };
+        let mut markers_covered_by_archive = BTreeSet::new();
+        for (i, (from, path, archive_output, owner)) in outputs.iter().enumerate() {
+            crate::catalog::validate_mutation_path(path)
+                .map_err(|e| io_error(&self.install_root, e))?;
+            if outputs[..i]
+                .iter()
+                .any(|(_, other, _, _)| overlaps(path, other))
+            {
+                return Err(conflict());
+            }
+            for (marker, marker_owner) in &markers {
+                if !overlaps(path, &marker.path) {
+                    continue;
+                }
+                if !*archive_output || owner != marker_owner {
+                    return Err(conflict());
+                }
+                let Some(tail) = marker.path.strip_prefix(path.as_str()) else {
+                    return Err(conflict());
+                };
+                source
+                    .require_type(from, !tail.is_empty())
+                    .map_err(|e| io_error(&self.staging_root, e))?;
+                if !tail.is_empty() {
+                    source
+                        .preflight_file(&format!("{from}{tail}"))
+                        .map_err(|e| io_error(&self.staging_root, e))?;
+                }
+                markers_covered_by_archive.insert(*marker_owner);
+            }
+            if self
+                .delete_after()
+                .file_paths
+                .iter()
+                .chain(&self.delete_after().directory_paths)
+                .any(|p| overlaps(path, p))
+            {
+                return Err(conflict());
+            }
+        }
+        for (i, (marker, owner)) in markers.iter().enumerate() {
+            if markers[..i]
+                .iter()
+                .any(|(other, _)| overlaps(&marker.path, &other.path))
+                || self
+                    .delete_after()
+                    .file_paths
+                    .iter()
+                    .chain(&self.delete_after().directory_paths)
+                    .any(|p| overlaps(&marker.path, p))
+            {
+                return Err(conflict());
+            }
+            if !markers_covered_by_archive.contains(owner) {
+                destination
+                    .preflight_file(&marker.path)
+                    .map_err(|e| io_error(&self.install_root, e))?;
+            }
+        }
+        for (_, target, archive, _) in &outputs {
+            if *archive {
+                destination.check_parent(target)
+            } else {
+                destination.preflight_file(target)
+            }
+            .map_err(|e| io_error(&self.install_root, e))?;
+        }
+        for path in self
+            .delete_after()
+            .file_paths
+            .iter()
+            .chain(&self.delete_after().directory_paths)
+        {
+            destination
+                .check_parent(path)
+                .map_err(|e| io_error(&self.install_root, e))?;
+        }
+        // Preserve archive-first, raw-second ordering while using the frozen list.
+        for (from, target, archive, _) in outputs
+            .iter()
+            .filter(|entry| entry.2)
+            .chain(outputs.iter().filter(|entry| !entry.2))
+        {
+            destination
+                .publish(source, from, target, *archive)
+                .map_err(|e| io_error(&self.install_root.join(target), e))?;
+        }
+        for (marker, _) in markers {
+            crate::catalog::write_install_marker_in(destination, &marker)
+                .map_err(|e| io_error(&self.install_root.join(&marker.path), e))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn move_into_place(&self) -> Result<(), InstallError> {
+        let staged = std::mem::take(&mut *self.staged.lock().expect("staged set lock poisoned"));
+        let tasks = self
+            .plan
+            .plan()
             .tasks
             .iter()
             .filter(|task| staged.contains(&task.install_path))
@@ -204,7 +486,7 @@ impl Installation {
 
         for task in &tasks {
             if let TaskInstall::Zip { archive } = &task.install {
-                write_install_marker(&self.install_root, &archive.marker)
+                crate::catalog::write_install_marker(&self.install_root, &archive.marker)
                     .map_err(|e| io_error(&self.install_root.join(&archive.marker.path), e))?;
             }
         }
@@ -213,6 +495,7 @@ impl Installation {
 
     fn planned(&self, install_path: &str) -> Result<&DownloadTask, InstallError> {
         self.plan
+            .plan()
             .tasks
             .iter()
             .find(|task| task.install_path == install_path)
@@ -232,7 +515,14 @@ impl Installation {
 
 impl Drop for Installation {
     fn drop(&mut self) {
-        if let Err(error) = remove_path(&self.staging_root) {
+        #[cfg(unix)]
+        let result = self
+            .root_handle
+            .remove(&self.staging_relative)
+            .map_err(|e| io_error(&self.staging_root, e));
+        #[cfg(not(unix))]
+        let result = remove_path(&self.staging_root);
+        if let Err(error) = result {
             log::warn!("failed to discard staged installation: {error}");
         }
     }
@@ -241,7 +531,16 @@ impl Drop for Installation {
 // Staging left behind by a killed process is never committed. Only safe before
 // this process begins any installation.
 pub(crate) fn discard_abandoned(install_root: &Path) -> Result<(), InstallError> {
-    remove_path(&install_root.join(STAGING_DIR))
+    #[cfg(unix)]
+    {
+        crate::catalog::ContainedDir::open(install_root)
+            .and_then(|root| root.remove(STAGING_DIR))
+            .map_err(|e| io_error(install_root, e))
+    }
+    #[cfg(not(unix))]
+    {
+        remove_path(&install_root.join(STAGING_DIR))
+    }
 }
 
 fn check_archive_layout(
@@ -267,6 +566,7 @@ fn check_archive_layout(
     Ok(())
 }
 
+#[cfg(any(test, not(unix)))]
 fn create_unique_dir(parent: &Path) -> Result<PathBuf, InstallError> {
     fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
     let stamp = SystemTime::now()
@@ -284,6 +584,7 @@ fn create_unique_dir(parent: &Path) -> Result<PathBuf, InstallError> {
     }
 }
 
+#[cfg(any(test, not(unix)))]
 fn create_parent_dir(path: &Path) -> Result<(), InstallError> {
     let Some(parent) = path.parent() else {
         return Ok(());
@@ -291,6 +592,7 @@ fn create_parent_dir(path: &Path) -> Result<(), InstallError> {
     fs::create_dir_all(parent).map_err(|e| io_error(parent, e))
 }
 
+#[cfg(any(test, not(unix)))]
 fn remove_path(path: &Path) -> Result<(), InstallError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -392,6 +694,73 @@ mod tests {
     }
 
     #[test]
+    fn invalid_plan_is_rejected_before_staging() {
+        let root = TempRoot::new();
+        for path in [
+            "../outside",
+            "/absolute",
+            "a/../outside",
+            "a//b",
+            "a\\b",
+            "C:/outside",
+            "",
+        ] {
+            assert!(
+                Installation::begin(&root.0, plan(vec![raw(path)])).is_err(),
+                "{path:?}"
+            );
+            assert!(!root.0.join(STAGING_DIR).exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_install_checks_root_and_existing_staging_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempRoot::new();
+        fs::set_permissions(&root.0, fs::Permissions::from_mode(0o700)).unwrap();
+        let installation = Installation::begin_private(&root.0, plan(vec![raw("a")])).unwrap();
+        drop(installation);
+        fs::set_permissions(root.0.join(STAGING_DIR), fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(Installation::begin_private(&root.0, plan(vec![raw("a")])).is_err());
+        fs::set_permissions(root.0.join(STAGING_DIR), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&root.0, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(Installation::begin_private(&root.0, plan(vec![raw("a")])).is_err());
+        assert!(Installation::begin(&root.0, plan(vec![raw("a")])).is_ok());
+    }
+
+    #[test]
+    fn conflicting_plans_fail_before_staging() {
+        let root = TempRoot::new();
+        for tasks in [
+            vec![raw("a"), raw("a")],
+            vec![raw("a"), raw("a/b")],
+            vec![raw(".staging/file")],
+        ] {
+            assert!(Installation::begin(&root.0, plan(tasks)).is_err());
+            assert!(!root.0.join(STAGING_DIR).exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_link_is_rejected_and_cleanup_preserves_other_entries() {
+        use std::os::unix::fs::symlink;
+        let root = TempRoot::new();
+        let outside = TempRoot::new();
+        write(outside.0.join("keep"), "safe");
+        symlink(&outside.0, root.0.join(STAGING_DIR)).unwrap();
+        assert!(Installation::begin(&root.0, plan(vec![raw("a")])).is_err());
+        discard_abandoned(&root.0).unwrap();
+        assert_eq!(fs::read_to_string(outside.0.join("keep")).unwrap(), "safe");
+        write(root.0.join("unrelated"), "safe");
+        let installation = Installation::begin(&root.0, plan(vec![raw("a")])).unwrap();
+        drop(installation);
+        discard_abandoned(&root.0).unwrap();
+        assert!(root.0.join("unrelated").exists());
+    }
+
+    #[test]
     fn archive_replaces_only_its_own_entries_and_reads_installed_after_commit() {
         let root = TempRoot::new();
         write(root.0.join("bin/espeak-ng-data/phontab"), "old");
@@ -432,6 +801,158 @@ mod tests {
         assert_eq!(fs::read_to_string(data.join("ko_dict")).unwrap(), "ko");
         assert!(!root.0.join("bin/espeak-ng-data.zip").exists());
         assert!(download_task_installed(&checker, &core));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_marker_type_conflict_preserves_existing_output() {
+        let root = TempRoot::new();
+        write(root.0.join("bin/first"), "old");
+        let first = raw("bin/first");
+        let mut zip = espeak_core();
+        if let TaskInstall::Zip { archive } = &mut zip.install {
+            archive.marker.path = "bin/espeak-ng-data/marker".into();
+        }
+        let installation =
+            Installation::begin(&root.0, plan(vec![first.clone(), zip.clone()])).unwrap();
+        stage_file(&installation, &first, "new");
+        stage_zip(&installation, &zip, &[("espeak-ng-data/marker/child", "x")]);
+        installation.mark_staged(&first).unwrap();
+        installation.mark_staged(&zip).unwrap();
+        assert!(installation.move_into_place().is_err());
+        assert_eq!(fs::read_to_string(root.0.join("bin/first")).unwrap(), "old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_marker_beneath_regular_file_is_rejected() {
+        let root = TempRoot::new();
+        write(root.0.join("bin/first"), "old");
+        let first = raw("bin/first");
+        let mut zip = espeak_core();
+        if let TaskInstall::Zip { archive } = &mut zip.install {
+            archive.marker.path = "bin/espeak-ng-data/marker/child".into();
+        }
+        let installation =
+            Installation::begin(&root.0, plan(vec![first.clone(), zip.clone()])).unwrap();
+        stage_file(&installation, &first, "new");
+        stage_zip(&installation, &zip, &[("espeak-ng-data/marker", "file")]);
+        installation.mark_staged(&first).unwrap();
+        installation.mark_staged(&zip).unwrap();
+        assert!(installation.move_into_place().is_err());
+        assert_eq!(fs::read_to_string(root.0.join("bin/first")).unwrap(), "old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_regular_marker_can_be_replaced() {
+        let root = TempRoot::new();
+        let zip = espeak_core();
+        let installation = Installation::begin(&root.0, plan(vec![zip.clone()])).unwrap();
+        stage_zip(
+            &installation,
+            &zip,
+            &[("espeak-ng-data/.install-info.json", "old")],
+        );
+        installation.mark_staged(&zip).unwrap();
+        installation.move_into_place().unwrap();
+        assert!(
+            root.0
+                .join("bin/espeak-ng-data/.install-info.json")
+                .is_file()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_repairs_marker_inside_replaced_directory() {
+        let root = TempRoot::new();
+        let mut zip = espeak_core();
+        let TaskInstall::Zip { archive } = &mut zip.install else {
+            panic!("expected ZIP task");
+        };
+        archive.marker.path = "bin/espeak-ng-data/lang/.install-info.json".into();
+        let marker = root.0.join(&archive.marker.path);
+        write(marker.join("stale"), "old");
+        let installation = Installation::begin(&root.0, plan(vec![zip.clone()])).unwrap();
+        stage_zip(
+            &installation,
+            &zip,
+            &[("espeak-ng-data/lang/.install-info.json", "archive")],
+        );
+        installation.mark_staged(&zip).unwrap();
+        installation.move_into_place().unwrap();
+        assert_eq!(fs::read_to_string(marker).unwrap(), "{\"version\":2}\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn late_invalid_destination_preserves_earlier_output() {
+        let root = TempRoot::new();
+        write(root.0.join("bin/first"), "old");
+        fs::create_dir_all(root.0.join("blocked")).unwrap();
+        let first = raw("bin/first");
+        let last = raw("blocked");
+        let installation =
+            Installation::begin(&root.0, plan(vec![first.clone(), last.clone()])).unwrap();
+        for task in [&first, &last] {
+            stage_file(&installation, task, "new");
+            installation.mark_staged(task).unwrap();
+        }
+        assert!(installation.move_into_place().is_err());
+        assert_eq!(fs::read_to_string(root.0.join("bin/first")).unwrap(), "old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_entry_conflicting_with_raw_file_is_rejected() {
+        let root = TempRoot::new();
+        write(root.0.join("bin/espeak-ng-data/phontab"), "old");
+        let zip = espeak_core();
+        let raw_task = raw("bin/espeak-ng-data/phontab");
+        let installation =
+            Installation::begin(&root.0, plan(vec![zip.clone(), raw_task.clone()])).unwrap();
+        stage_zip(
+            &installation,
+            &zip,
+            &[("espeak-ng-data/phontab", "archive")],
+        );
+        stage_file(&installation, &raw_task, "raw");
+        installation.mark_staged(&zip).unwrap();
+        installation.mark_staged(&raw_task).unwrap();
+        assert!(installation.move_into_place().is_err());
+        assert_eq!(
+            fs::read_to_string(root.0.join("bin/espeak-ng-data/phontab")).unwrap(),
+            "old"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_archive_link_is_rejected_before_any_publication() {
+        use std::os::unix::fs::symlink;
+        let root = TempRoot::new();
+        let raw_task = raw("bin/existing");
+        let zip = espeak_core();
+        write(root.0.join("bin/existing"), "old");
+        let installation =
+            Installation::begin(&root.0, plan(vec![raw_task.clone(), zip.clone()])).unwrap();
+        stage_file(&installation, &raw_task, "new");
+        stage_zip(&installation, &zip, &[("espeak-ng-data/ok", "ok")]);
+        symlink(
+            "/outside",
+            installation
+                .unpack_dir(&zip.install_path)
+                .join("espeak-ng-data/link"),
+        )
+        .unwrap();
+        installation.mark_staged(&raw_task).unwrap();
+        installation.mark_staged(&zip).unwrap();
+        assert!(installation.move_into_place().is_err());
+        assert_eq!(
+            fs::read_to_string(root.0.join("bin/existing")).unwrap(),
+            "old"
+        );
     }
 
     #[test]
