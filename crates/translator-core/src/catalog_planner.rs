@@ -11,6 +11,97 @@ use super::model::{
     TtsSpeakerEntry, TtsVoicePackInfo, TtsVoicePickerRegion,
 };
 
+/// Reject non-portable and escaping paths before deriving filesystem destinations.
+pub fn validate_relative_path(path: &str) -> std::io::Result<()> {
+    if !path.is_empty()
+        && !path.contains(['\\', ':', '\0'])
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+    {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid relative install path",
+        ))
+    }
+}
+
+pub fn validate_mutation_path(path: &str) -> std::io::Result<()> {
+    validate_relative_path(path)?;
+    if path.split('/').next() == Some(".staging") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "reserved staging path",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_delete_plan_paths(plan: &DeletePlan) -> std::io::Result<()> {
+    for path in plan.file_paths.iter().chain(&plan.directory_paths) {
+        validate_mutation_path(path)?;
+    }
+    Ok(())
+}
+
+/// An owned download plan whose path fields have passed lexical validation.
+/// Filesystem operations must additionally enforce containment against links.
+#[derive(Debug, Clone)]
+pub struct CheckedDownloadPlan(DownloadPlan);
+
+impl CheckedDownloadPlan {
+    pub fn new(plan: DownloadPlan) -> std::io::Result<Self> {
+        validate_download_plan_paths(&plan)?;
+        Ok(Self(plan))
+    }
+
+    pub fn plan(&self) -> &DownloadPlan {
+        &self.0
+    }
+}
+
+pub fn validate_download_plan_paths(plan: &DownloadPlan) -> std::io::Result<()> {
+    validate_delete_plan_paths(&plan.delete_after)?;
+    let mut paths = std::collections::BTreeSet::new();
+    for task in &plan.tasks {
+        validate_mutation_path(&task.install_path)?;
+        if !paths.insert(task.install_path.as_str()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "duplicate install path",
+            ));
+        }
+        if let TaskInstall::Zip { archive } = &task.install {
+            if !archive.extract_to.is_empty() {
+                validate_relative_path(&archive.extract_to)?;
+            }
+            validate_relative_path(&archive.root_dir)?;
+            if archive.root_dir.contains('/') {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "archive root must be one component",
+                ));
+            }
+            validate_mutation_path(&archive.marker.path)?;
+            validate_mutation_path(&archive.install_dir())?;
+        }
+    }
+    for path in &paths {
+        if path
+            .match_indices('/')
+            .any(|(index, _)| paths.contains(&path[..index]))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "conflicting install paths",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackInstallStatus {
     pub pack_id: String,
@@ -90,19 +181,41 @@ struct InstallMarkerFile {
     version: i32,
 }
 
+#[cfg(unix)]
+pub fn write_install_marker_in(
+    root: &super::fs_boundary::ContainedDir,
+    marker: &InstallMarker,
+) -> std::io::Result<()> {
+    validate_mutation_path(&marker.path)?;
+    let json = serde_json::to_string(&InstallMarkerFile {
+        version: marker.version,
+    })
+    .expect("marker serializes");
+    root.write_atomic(&marker.path, (json + "\n").as_bytes())
+}
+
 pub fn write_install_marker(
     base_dir: &std::path::Path,
     marker: &InstallMarker,
 ) -> std::io::Result<()> {
-    let marker_file = base_dir.join(&marker.path);
-    if let Some(parent) = marker_file.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    validate_mutation_path(&marker.path)?;
     let json = serde_json::to_string(&InstallMarkerFile {
         version: marker.version,
     })
     .expect("a marker always serializes");
-    std::fs::write(marker_file, json + "\n")
+    #[cfg(unix)]
+    {
+        super::fs_boundary::ContainedDir::open(base_dir)?
+            .write_atomic(&marker.path, (json + "\n").as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        let marker_file = base_dir.join(&marker.path);
+        if let Some(parent) = marker_file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(marker_file, json + "\n")
+    }
 }
 
 /// Select the on-device ONNX→MNN conversions for the current install: only
@@ -116,6 +229,10 @@ pub fn plan_migrations(
     catalog
         .migrations
         .iter()
+        .filter(|entry| {
+            validate_mutation_path(&entry.onnx).is_ok()
+                && validate_mutation_path(&entry.mnn).is_ok()
+        })
         .filter(|entry| checker.file_exists(&entry.onnx))
         .map(|entry| {
             let action = if checker.file_exists(&entry.mnn) {

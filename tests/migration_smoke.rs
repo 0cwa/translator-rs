@@ -72,3 +72,102 @@ fn plan_filters_present_files_and_discard_removes_only_onnx() {
 
     fs::remove_dir_all(&dir).ok();
 }
+
+#[cfg(unix)]
+#[test]
+fn delete_and_migration_discard_reject_linked_parents_before_mutation() {
+    use std::os::unix::fs::symlink;
+    use translator::catalog::{DeletePlan, MigrationAction, MigrationEntry, MigrationJob};
+    let dir = unique_dir("contained");
+    fs::create_dir(dir.join("base")).unwrap();
+    fs::create_dir(dir.join("outside")).unwrap();
+    fs::write(dir.join("base/keep"), b"keep").unwrap();
+    fs::write(dir.join("outside/file"), b"outside").unwrap();
+    symlink(dir.join("outside"), dir.join("base/link")).unwrap();
+    let catalog = parse_and_validate_catalog(&catalog_json("[]")).unwrap();
+    let session =
+        TranslatorSession::from_catalog(catalog, dir.join("base").to_string_lossy().into_owned());
+    session.apply_delete_plan(&DeletePlan {
+        file_paths: vec!["keep".into(), "link/file".into()],
+        directory_paths: vec![],
+    });
+    assert!(dir.join("base/keep").exists());
+    assert!(dir.join("outside/file").exists());
+    let job = |onnx: &str| MigrationJob {
+        entry: MigrationEntry {
+            onnx: onnx.into(),
+            mnn: "model.mnn".into(),
+            quant_bits: 8,
+            onnx_bytes: 1,
+            mnn_bytes: 1,
+            feature: "tts".into(),
+        },
+        action: MigrationAction::Convert,
+    };
+    session.discard_migration(&[job("keep"), job("link/file")]);
+    assert!(dir.join("base/keep").exists());
+    assert!(dir.join("outside/file").exists());
+    fs::create_dir(dir.join("base/remove-dir")).unwrap();
+    fs::write(dir.join("base/remove-dir/file"), b"nested").unwrap();
+    session.apply_delete_plan(&DeletePlan {
+        file_paths: vec![],
+        directory_paths: vec!["keep".into(), "link".into(), "remove-dir".into()],
+    });
+    assert!(dir.join("base/keep").exists());
+    assert!(dir.join("base/link").is_symlink());
+    assert!(dir.join("outside/file").exists());
+    assert!(!dir.join("base/remove-dir").exists());
+    session.apply_delete_plan(&DeletePlan {
+        file_paths: vec!["missing".into(), "keep".into()],
+        directory_paths: vec![],
+    });
+    assert!(!dir.join("base/keep").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn commit_rejects_replaced_root_before_mutation() {
+    use translator::catalog::{DeletePlan, DownloadPlan, DownloadTask, TaskInstall};
+    use translator::install::{InstallError, StageTarget};
+    let dir = unique_dir("root-swap");
+    let base = dir.join("base");
+    fs::create_dir(&base).unwrap();
+    fs::write(base.join("old"), b"old").unwrap();
+    let catalog = parse_and_validate_catalog(&catalog_json("[]")).unwrap();
+    let session = TranslatorSession::from_catalog(catalog, base.to_string_lossy().into_owned());
+    let task = DownloadTask {
+        pack_id: "p".into(),
+        install_path: "new".into(),
+        url: "u".into(),
+        size_bytes: 1,
+        install: TaskInstall::Raw,
+    };
+    let installation = session
+        .begin_install(DownloadPlan {
+            tasks: vec![task.clone()],
+            total_size: 1,
+            delete_after: DeletePlan {
+                file_paths: vec!["old".into()],
+                directory_paths: vec![],
+            },
+        })
+        .unwrap();
+    let StageTarget::File { path, .. } = installation.stage_target(&task).unwrap() else {
+        panic!("expected file")
+    };
+    fs::write(path, b"new").unwrap();
+    installation.mark_staged(&task).unwrap();
+    fs::rename(&base, dir.join("original")).unwrap();
+    fs::create_dir(&base).unwrap();
+    fs::write(base.join("old"), b"replacement").unwrap();
+    assert!(matches!(
+        session.commit_install(&installation),
+        Err(InstallError::InstallRootChanged { .. })
+    ));
+    assert_eq!(fs::read(dir.join("original/old")).unwrap(), b"old");
+    assert_eq!(fs::read(base.join("old")).unwrap(), b"replacement");
+    assert!(!base.join("new").exists());
+    drop(installation);
+    fs::remove_dir_all(dir).unwrap();
+}
