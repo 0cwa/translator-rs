@@ -1,11 +1,13 @@
 use std::borrow::Cow;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::urls_and_hashtags::strip_urls_and_hashtags;
+use mnn_sys::{InferenceConfig, MemoryMode, PowerMode};
 use piper_rs::{
-    Backend, BoundaryAfter, CoquiVitsModel, CotoviaVitsModel, Espeak, GlowTtsHifiganModel,
-    KokoroLanguage, KokoroMnnModel, MmsModel, PhonemeChunk as PiperPhonemeChunk, PiperModel,
-    SherpaVitsModel,
+    BoundaryAfter, CoquiVitsModel, CotoviaVitsModel, Espeak, GlowTtsHifiganModel, KokoroLanguage,
+    KokoroMnnModel, MmsModel, PhonemeChunk as PiperPhonemeChunk, PiperModel, SherpaVitsModel,
 };
 use translator_core::api::{LanguageCode, TranslatorError, VoiceName};
 use translator_core::catalog::{CatalogSnapshot, ResolvedTtsVoiceFiles};
@@ -28,6 +30,7 @@ fn log_error(message: impl AsRef<str>) {
 pub struct SpeechCache {
     model: Option<CachedSpeechModel>,
     espeak: Option<OpenEspeak>,
+    inference_threads: NonZeroUsize,
 }
 
 struct OpenEspeak {
@@ -36,21 +39,26 @@ struct OpenEspeak {
 }
 
 impl SpeechCache {
-    pub fn new() -> Self {
+    pub fn new(inference_threads: NonZeroUsize) -> Self {
         Self {
             model: None,
             espeak: None,
+            inference_threads,
         }
     }
 
     pub fn clear(&mut self) {
         self.model = None;
     }
-}
 
-impl Default for SpeechCache {
-    fn default() -> Self {
-        Self::new()
+    /// The thread count is fixed when a model loads, so a change drops the
+    /// loaded model and the next use reloads it with the new count.
+    pub fn set_inference_threads(&mut self, inference_threads: NonZeroUsize) {
+        if self.inference_threads == inference_threads {
+            return;
+        }
+        self.inference_threads = inference_threads;
+        self.model = None;
     }
 }
 
@@ -447,7 +455,10 @@ fn japanese_dict_path(support_data_root: &str) -> Result<PathBuf, String> {
     Ok(candidate)
 }
 
-fn load_speech_model(paths: &SpeechModelPaths) -> Result<SpeechModel, String> {
+fn load_speech_model(
+    paths: &SpeechModelPaths,
+    inference_threads: NonZeroUsize,
+) -> Result<SpeechModel, String> {
     let SpeechModelPaths {
         engine,
         model: model_path,
@@ -459,6 +470,10 @@ fn load_speech_model(paths: &SpeechModelPaths) -> Result<SpeechModel, String> {
     if aux_path.is_empty() {
         return Err(format!("Missing auxiliary path for TTS engine `{engine}`"));
     }
+    // Threads beyond the performance cores land on efficiency cores, and every
+    // layer then waits on the slowest of them. High power pins the pool to the
+    // fastest cores instead of leaving placement to the scheduler.
+    let config = InferenceConfig::new(inference_threads).with_power(PowerMode::High);
 
     match engine {
         TtsEngine::KokoroMnn => {
@@ -467,9 +482,13 @@ fn load_speech_model(paths: &SpeechModelPaths) -> Result<SpeechModel, String> {
                 .as_deref()
                 .ok_or_else(|| "Kokoro voice pack has no locale".to_string())?;
             let language = KokoroLanguage::from_locale(locale).map_err(|err| format!("{err}"))?;
-            let mut model =
-                KokoroMnnModel::new(Path::new(model_path), Path::new(aux_path), language)
-                    .map_err(|err| format!("Failed to load Kokoro MNN voice: {err}"))?;
+            let mut model = KokoroMnnModel::new(
+                Path::new(model_path),
+                Path::new(aux_path),
+                language,
+                &config.clone().with_memory(MemoryMode::Low),
+            )
+            .map_err(|err| format!("Failed to load Kokoro MNN voice: {err}"))?;
             if language == KokoroLanguage::Japanese {
                 let dict_path = japanese_dict_path(paths.support_root())?;
                 model
@@ -482,7 +501,7 @@ fn load_speech_model(paths: &SpeechModelPaths) -> Result<SpeechModel, String> {
             Path::new(model_path),
             Path::new(aux_path),
             language_code,
-            &Backend::Cpu,
+            &config,
         )
         .map(SpeechModel::Mms)
         .map_err(|err| format!("Failed to load MMS voice: {err}")),
@@ -490,12 +509,12 @@ fn load_speech_model(paths: &SpeechModelPaths) -> Result<SpeechModel, String> {
             Path::new(model_path),
             Path::new(aux_path),
             language_code,
-            &Backend::Cpu,
+            &config,
         )
         .map(SpeechModel::CoquiVits)
         .map_err(|err| format!("Failed to load Coqui VITS voice: {err}")),
         TtsEngine::CotoviaVits => {
-            CotoviaVitsModel::new(Path::new(model_path), Path::new(aux_path), &Backend::Cpu)
+            CotoviaVitsModel::new(Path::new(model_path), Path::new(aux_path), &config)
                 .map(SpeechModel::CotoviaVits)
                 .map_err(|err| format!("Failed to load Cotovia VITS voice: {err}"))
         }
@@ -507,31 +526,30 @@ fn load_speech_model(paths: &SpeechModelPaths) -> Result<SpeechModel, String> {
                 Path::new(model_path),
                 Path::new(vocoder),
                 Path::new(aux_path),
-                &Backend::Cpu,
+                &config,
             )
             .map(SpeechModel::GlowTtsHifigan)
             .map_err(|err| format!("Failed to load GlowTTS + HiFiGAN voice: {err}"))
         }
         TtsEngine::SherpaVits => {
-            SherpaVitsModel::new(Path::new(model_path), Path::new(aux_path), &Backend::Cpu)
+            SherpaVitsModel::new(Path::new(model_path), Path::new(aux_path), &config)
                 .map(SpeechModel::SherpaVits)
                 .map_err(|err| format!("Failed to load Sherpa VITS voice: {err}"))
         }
         TtsEngine::Mimic3 => {
-            PiperModel::from_mimic3(Path::new(model_path), Path::new(aux_path), &Backend::Cpu)
+            PiperModel::from_mimic3(Path::new(model_path), Path::new(aux_path), &config)
                 .map(SpeechModel::Piper)
                 .map_err(|err| format!("Failed to load Mimic3 voice: {err}"))
         }
-        TtsEngine::Piper => {
-            PiperModel::new(Path::new(model_path), Path::new(aux_path), &Backend::Cpu)
-                .map(SpeechModel::Piper)
-                .map_err(|err| format!("Failed to load Piper voice: {err}"))
-        }
+        TtsEngine::Piper => PiperModel::new(Path::new(model_path), Path::new(aux_path), &config)
+            .map(SpeechModel::Piper)
+            .map_err(|err| format!("Failed to load Piper voice: {err}")),
     }
 }
 
 fn with_cached_model<T>(
     slot: &mut Option<CachedSpeechModel>,
+    inference_threads: NonZeroUsize,
     paths: &SpeechModelPaths,
     f: impl FnOnce(&mut CachedSpeechModel) -> Result<T, String>,
 ) -> Result<T, String> {
@@ -555,10 +573,10 @@ fn with_cached_model<T>(
         );
         let model_load_started_at = Instant::now();
         eprintln!(
-            "tts.model: load.start engine={} language={}",
-            engine, language_code
+            "tts.model: load.start engine={} language={} inference_threads={}",
+            engine, language_code, inference_threads
         );
-        let model = load_speech_model(paths)?;
+        let model = load_speech_model(paths, inference_threads)?;
         eprintln!(
             "tts.model: load.done engine={} language={} took_ms={}",
             engine,
@@ -767,30 +785,35 @@ fn synthesize_pcm(
         "Synthesizing speech with engine={} model={}",
         paths.engine, paths.model
     ));
-    let (samples, sample_rate) = with_cached_model(&mut cache.model, paths, |cached_model| {
-        let reads_text = matches!(cached_model.model, SpeechModel::CotoviaVits(_));
-        let content = if is_phonemes || reads_text {
-            log_debug(format!(
-                "synthesizing direct chunk with {} char(s)",
-                text.chars().count()
-            ));
-            Cow::Borrowed(text)
-        } else {
-            let phonemize_started_at = Instant::now();
-            let phonemes = phonemize(&mut cached_model.model, espeak, text)?;
-            log_debug(format!(
-                "phonemize produced 1 chunk, {} phoneme char(s)",
-                phonemes.chars().count(),
-            ));
-            log_timing("phonemize", phonemize_started_at);
-            Cow::Owned(phonemes)
-        };
+    let (samples, sample_rate) = with_cached_model(
+        &mut cache.model,
+        cache.inference_threads,
+        paths,
+        |cached_model| {
+            let reads_text = matches!(cached_model.model, SpeechModel::CotoviaVits(_));
+            let content = if is_phonemes || reads_text {
+                log_debug(format!(
+                    "synthesizing direct chunk with {} char(s)",
+                    text.chars().count()
+                ));
+                Cow::Borrowed(text)
+            } else {
+                let phonemize_started_at = Instant::now();
+                let phonemes = phonemize(&mut cached_model.model, espeak, text)?;
+                log_debug(format!(
+                    "phonemize produced 1 chunk, {} phoneme char(s)",
+                    phonemes.chars().count(),
+                ));
+                log_timing("phonemize", phonemize_started_at);
+                Cow::Owned(phonemes)
+            };
 
-        let synth_started_at = Instant::now();
-        let result = synthesize(cached_model, &content, speech_speed, voice_name, speaker_id)?;
-        log_timing("infer", synth_started_at);
-        Ok(result)
-    })?;
+            let synth_started_at = Instant::now();
+            let result = synthesize(cached_model, &content, speech_speed, voice_name, speaker_id)?;
+            log_timing("infer", synth_started_at);
+            Ok(result)
+        },
+    )?;
 
     let convert_started_at = Instant::now();
     let pcm_samples: Vec<i16> = samples
@@ -817,9 +840,12 @@ fn list_voices(
     cache: &mut SpeechCache,
     paths: &SpeechModelPaths,
 ) -> Result<Vec<TtsVoiceOption>, String> {
-    with_cached_model(&mut cache.model, paths, |cached_model| {
-        Ok(visible_voices(&cached_model.voices))
-    })
+    with_cached_model(
+        &mut cache.model,
+        cache.inference_threads,
+        paths,
+        |cached_model| Ok(visible_voices(&cached_model.voices)),
+    )
 }
 
 fn phonemize_chunks(
@@ -838,22 +864,27 @@ fn phonemize_chunks(
         paths.engine, paths.model
     ));
 
-    with_cached_model(&mut cache.model, paths, |cached_model| {
-        let phonemize_started_at = Instant::now();
-        let phonemes = phonemize(&mut cached_model.model, espeak, text)?;
-        let phoneme_chunks = vec![PiperPhonemeChunk {
-            phonemes,
-            boundary_after: BoundaryAfter::Paragraph,
-        }];
-        log_debug(format!(
-            "phonemize produced {} chunk(s), {} phoneme char(s), chunk sizes [{}]",
-            phoneme_chunks.len(),
-            phoneme_chunks[0].phonemes.chars().count(),
-            summarize_phoneme_chunk_sizes(&phoneme_chunks),
-        ));
-        log_timing("phonemize", phonemize_started_at);
-        Ok(phoneme_chunks)
-    })
+    with_cached_model(
+        &mut cache.model,
+        cache.inference_threads,
+        paths,
+        |cached_model| {
+            let phonemize_started_at = Instant::now();
+            let phonemes = phonemize(&mut cached_model.model, espeak, text)?;
+            let phoneme_chunks = vec![PiperPhonemeChunk {
+                phonemes,
+                boundary_after: BoundaryAfter::Paragraph,
+            }];
+            log_debug(format!(
+                "phonemize produced {} chunk(s), {} phoneme char(s), chunk sizes [{}]",
+                phoneme_chunks.len(),
+                phoneme_chunks[0].phonemes.chars().count(),
+                summarize_phoneme_chunk_sizes(&phoneme_chunks),
+            ));
+            log_timing("phonemize", phonemize_started_at);
+            Ok(phoneme_chunks)
+        },
+    )
 }
 
 fn to_phoneme_chunk(chunk: PiperPhonemeChunk) -> PhonemeChunk {
@@ -865,18 +896,6 @@ fn to_phoneme_chunk(chunk: PiperPhonemeChunk) -> PhonemeChunk {
             BoundaryAfter::Paragraph => SpeechChunkBoundary::Paragraph,
         },
     }
-}
-
-fn is_url(word: &str) -> bool {
-    let lower = word.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.")
-}
-
-fn strip_urls_and_hashtags(text: &str) -> String {
-    text.split_whitespace()
-        .filter(|word| !is_url(word) && !word.starts_with('#'))
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn plan_speech_chunks_for_text(
@@ -899,28 +918,4 @@ fn plan_speech_chunks_for_text(
                 .map(|chunks| chunks.into_iter().map(to_phoneme_chunk).collect::<Vec<_>>())
         },
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::strip_urls_and_hashtags;
-
-    #[test]
-    fn strips_urls_and_hashtags_keeping_surrounding_words() {
-        let input = "Check https://example.com/path now #cool and www.foo.org too";
-        assert_eq!(strip_urls_and_hashtags(input), "Check now and too");
-    }
-
-    #[test]
-    fn keeps_plain_text_untouched() {
-        assert_eq!(
-            strip_urls_and_hashtags("just plain words"),
-            "just plain words"
-        );
-    }
-
-    #[test]
-    fn keeps_hash_only_when_not_leading() {
-        assert_eq!(strip_urls_and_hashtags("C# is fine"), "C# is fine");
-    }
 }

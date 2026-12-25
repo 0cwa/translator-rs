@@ -13,6 +13,7 @@ use crate::api::ScriptedLanguage;
 use crate::catalog::language_rows_in_snapshot;
 use crate::document::{DocumentFormat, DocumentOptions, PdfImages, translate_document_bytes};
 use crate::font_provider::FontProvider;
+use crate::html_translate;
 use crate::language::Language;
 use crate::language_detect::detect_language_robust_code;
 use crate::txt::TxtLayout;
@@ -351,8 +352,12 @@ impl Api {
         };
         let to = languages.require("target", target)?;
         let (from, detected) = if source == AUTO_SOURCE {
+            let sample = match format {
+                OutputFormat::Text => query.joined(),
+                OutputFormat::Html => html_translate::translatable_text(query.texts()),
+            };
             let detected = languages
-                .detect(&query.joined())
+                .detect(&sample)
                 .ok_or_else(|| ApiError::bad_request("could not detect source language"))?;
             (detected.clone(), Some(detected))
         } else {
@@ -543,9 +548,9 @@ impl Api {
         } else {
             Some(languages.require("source", &form.source)?)
         };
-        if format == DocumentFormat::Txt && from.is_none() {
+        if format.requires_source() && from.is_none() {
             return Err(ApiError::bad_request(
-                "'source' is required for text documents",
+                "'source' is required for text documents and subtitles",
             ));
         }
         if let Some(from) = &from {
@@ -701,6 +706,7 @@ fn read_file_form(request: &Request) -> Result<FileForm, ApiError> {
 fn document_mime(format: DocumentFormat) -> &'static str {
     match format {
         DocumentFormat::Txt => "text/plain",
+        DocumentFormat::Srt => "application/x-subrip",
         #[cfg(feature = "odt")]
         DocumentFormat::Odt => "application/vnd.oasis.opendocument.text",
         #[cfg(feature = "epub")]

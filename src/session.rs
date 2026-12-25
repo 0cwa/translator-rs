@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -7,11 +8,13 @@ use crate::catalog::{
     CatalogSnapshot, DeletePlan, DownloadPlan, DownloadTask, FsPackInstallChecker,
     LanguageAvailabilityRow, LanguageOverview, MigrationJob, PackInstallChecker,
     build_catalog_snapshot, build_language_overview, download_task_installed,
-    language_rows_in_snapshot, parse_and_validate_catalog, plan_delete_dictionary,
-    plan_delete_language, plan_delete_superseded_tts, plan_delete_support_by_kind, plan_delete_tts,
-    plan_delete_tts_pack, plan_dictionary_download, plan_language_install, plan_migrations,
-    plan_support_download_by_kind, plan_tts_download, select_best_catalog,
+    language_rows_in_snapshot, parse_and_validate_catalog, plan_asr_download, plan_delete_asr,
+    plan_delete_dictionary, plan_delete_language, plan_delete_superseded_tts,
+    plan_delete_support_by_kind, plan_delete_tts, plan_delete_tts_pack, plan_dictionary_download,
+    plan_language_install, plan_migrations, plan_support_download_by_kind, plan_tts_download,
+    select_best_catalog,
 };
+use crate::cpu::{CpuTopology, InferenceThreads};
 use crate::install::{InstallError, Installation};
 use crate::routing::MixedTextTranslationResult;
 #[cfg(feature = "ppocr")]
@@ -19,6 +22,7 @@ use crate::settings::BackgroundMode;
 use crate::translate::TranslationWithAlignment;
 use crate::translate::TranslationWithAlternatives;
 use crate::translate::Translator;
+use translator_core::thread_priority::BackgroundPriority;
 
 #[cfg(feature = "dictionary")]
 use crate::tarkka::WordWithTaggedEntries;
@@ -37,6 +41,14 @@ use translator_align::engine::DocAlignEngine;
 #[cfg(feature = "ppocr")]
 use translator_ocr::engine::OcrEngine;
 
+#[cfg(feature = "asr")]
+use crate::catalog::{AsrEngine, ResolvedAsrFiles, resolve_asr_files};
+#[cfg(feature = "asr")]
+use translator_asr::{
+    LanguageDetection, LiveTranscription, SpeechCandidate, SpeechModel, SpokenLanguage,
+    TranscriptionListener,
+};
+
 #[cfg(feature = "tts")]
 use crate::api::VoiceName;
 #[cfg(feature = "tts")]
@@ -52,6 +64,7 @@ pub enum Feature {
     Core,
     Dictionary,
     Tts,
+    Asr,
 }
 
 pub struct TranslatorSession {
@@ -62,6 +75,10 @@ pub struct TranslatorSession {
     /// Translations are serialized through the session's engine mutex, so a
     /// single per-session flag unambiguously targets the active document.
     document_cancel: AtomicBool,
+    cpu: CpuTopology,
+    /// What `set_inference_threads` last resolved to, kept so the CPU probe
+    /// measures with the count the models load with.
+    inference_threads: Mutex<NonZeroUsize>,
     bergamot: Mutex<BergamotEngine>,
     #[cfg(feature = "tts")]
     tts: Mutex<TtsEngine>,
@@ -74,26 +91,32 @@ pub struct TranslatorSession {
 }
 
 impl TranslatorSession {
-    pub fn from_snapshot(snapshot: CatalogSnapshot) -> Self {
+    pub fn from_snapshot(snapshot: CatalogSnapshot, cpu: CpuTopology) -> Self {
         Self {
             snapshot: RwLock::new(Arc::new(snapshot)),
             document_cancel: AtomicBool::new(false),
+            inference_threads: Mutex::new(cpu.performance_cores()),
             bergamot: Mutex::new(BergamotEngine::new()),
             #[cfg(feature = "tts")]
-            tts: Mutex::new(TtsEngine::new()),
+            tts: Mutex::new(TtsEngine::new(cpu.performance_cores())),
             #[cfg(feature = "dictionary")]
             dictionary: Mutex::new(DictionaryEngine::new()),
             #[cfg(feature = "doc-align")]
-            doc_align: Mutex::new(DocAlignEngine::new()),
+            doc_align: Mutex::new(DocAlignEngine::new(cpu.performance_cores())),
             #[cfg(feature = "ppocr")]
-            ocr: Mutex::new(OcrEngine::new()),
+            ocr: Mutex::new(OcrEngine::new(cpu.performance_cores())),
+            cpu,
         }
     }
 
-    pub fn from_catalog(catalog: crate::catalog::LanguageCatalog, base_dir: String) -> Self {
+    pub fn from_catalog(
+        catalog: crate::catalog::LanguageCatalog,
+        base_dir: String,
+        cpu: CpuTopology,
+    ) -> Self {
         let checker = FsPackInstallChecker::new(&base_dir);
         let snapshot = build_catalog_snapshot(catalog, base_dir, &checker);
-        Self::from_snapshot(snapshot)
+        Self::from_snapshot(snapshot, cpu)
     }
 
     fn engine(&self) -> &Mutex<BergamotEngine> {
@@ -116,6 +139,7 @@ impl TranslatorSession {
         disk_json: Option<&str>,
         base_dir: String,
         install_checker: &C,
+        cpu: CpuTopology,
     ) -> Result<Self, TranslatorError>
     where
         C: PackInstallChecker,
@@ -127,7 +151,7 @@ impl TranslatorSession {
             )
         })?;
         let snapshot = build_catalog_snapshot(catalog, base_dir, install_checker);
-        Ok(Self::from_snapshot(snapshot))
+        Ok(Self::from_snapshot(snapshot, cpu))
     }
 
     pub fn snapshot(&self) -> Arc<CatalogSnapshot> {
@@ -270,11 +294,14 @@ impl TranslatorSession {
         build_language_overview(&self.snapshot())
     }
 
-    /// Every available language paired with its catalog script, for callers
-    /// that pick fonts or detect a source language.
-    pub fn available_languages(&self) -> Vec<translator_core::api::ScriptedLanguage> {
+    /// Languages text can be translated from or into, paired with their
+    /// catalog script: the candidates for source detection. A detected
+    /// language without a model has no translation plan, so offering every
+    /// catalog language would silently drop text detected as one of them.
+    pub fn installed_languages(&self) -> Vec<translator_core::api::ScriptedLanguage> {
         self.language_rows()
             .into_iter()
+            .filter(|row| row.availability.translator_files() || row.language.is_english())
             .map(|row| row.language.scripted())
             .collect()
     }
@@ -287,6 +314,7 @@ impl TranslatorSession {
     }
 
     pub fn warm(&self, from_code: &str, to_code: &str) -> Result<(), TranslatorError> {
+        let _priority = BackgroundPriority::enter();
         let snap = self.snapshot();
         let mut engine = self.engine().lock().expect("engine lock poisoned");
         Translator::new(&mut engine, &snap)
@@ -299,6 +327,7 @@ impl TranslatorSession {
         to_code: &str,
         text: &str,
     ) -> Result<String, TranslatorError> {
+        let _priority = BackgroundPriority::enter();
         let snap = self.snapshot();
         let mut engine = self.engine().lock().expect("engine lock poisoned");
         Translator::new(&mut engine, &snap).translate_text(
@@ -314,6 +343,7 @@ impl TranslatorSession {
         to_code: &str,
         text: &str,
     ) -> Result<TranslationWithAlternatives, TranslatorError> {
+        let _priority = BackgroundPriority::enter();
         let snap = self.snapshot();
         let mut engine = self.engine().lock().expect("engine lock poisoned");
         Translator::new(&mut engine, &snap).translate_text_with_alternatives(
@@ -330,6 +360,7 @@ impl TranslatorSession {
         source: &str,
         forced_prefix: &str,
     ) -> Result<TranslationWithAlternatives, TranslatorError> {
+        let _priority = BackgroundPriority::enter();
         let snap = self.snapshot();
         let mut engine = self.engine().lock().expect("engine lock poisoned");
         Translator::new(&mut engine, &snap).steer_text(
@@ -363,6 +394,7 @@ impl TranslatorSession {
         texts: &[String],
         on_progress: &(dyn Fn(usize, usize) + Sync),
     ) -> Result<Vec<String>, TranslatorError> {
+        let _priority = BackgroundPriority::enter();
         let ctx = TranslateCtx {
             cancel: &self.document_cancel,
             on_progress,
@@ -383,6 +415,7 @@ impl TranslatorSession {
         to_code: &str,
         fragments: &[String],
     ) -> Result<Vec<String>, TranslatorError> {
+        let _priority = BackgroundPriority::enter();
         let snap = self.snapshot();
         let mut engine = self.engine().lock().expect("engine lock poisoned");
         Translator::new(&mut engine, &snap).translate_html_fragments(
@@ -399,6 +432,7 @@ impl TranslatorSession {
         target_code: &str,
         available_language_codes: &[LanguageCode],
     ) -> Result<MixedTextTranslationResult, TranslatorError> {
+        let _priority = BackgroundPriority::enter();
         let snap = self.snapshot();
         let mut engine = self.engine().lock().expect("engine lock poisoned");
         Translator::new(&mut engine, &snap).translate_mixed_texts(
@@ -417,6 +451,7 @@ impl TranslatorSession {
         target_code: &str,
         available_language_codes: &[LanguageCode],
     ) -> Result<Vec<crate::translate::TranslationWithAlignment>, TranslatorError> {
+        let _priority = BackgroundPriority::enter();
         let snap = self.snapshot();
         let mut engine = self.engine().lock().expect("engine lock poisoned");
         Translator::new(&mut engine, &snap).translate_mixed_texts_with_alignment(
@@ -435,6 +470,7 @@ impl TranslatorSession {
         texts: &[String],
         on_progress: &(dyn Fn(usize, usize) + Sync),
     ) -> Result<Option<Vec<TranslationWithAlignment>>, TranslatorError> {
+        let _priority = BackgroundPriority::enter();
         let ctx = TranslateCtx {
             cancel: &self.document_cancel,
             on_progress,
@@ -461,6 +497,7 @@ impl TranslatorSession {
         // Optional boxes from a prior `detect_image_boxes` call; when `Some`, detection is skipped.
         detection: Option<Vec<crate::ocr::DetectedTextBox>>,
     ) -> Result<crate::ocr::RecognizedImageOverlay, TranslatorError> {
+        let _priority = BackgroundPriority::enter();
         let still =
             crate::ocr_runtime::build_still_image(rgba_bytes, width, height, max_image_size)?;
         self.translate_from_still(
@@ -487,6 +524,7 @@ impl TranslatorSession {
         height: u32,
         max_image_size: u32,
     ) -> Result<crate::live_frame::StillImage, TranslatorError> {
+        let _priority = BackgroundPriority::enter();
         crate::ocr_runtime::build_still_image(rgba_bytes, width, height, max_image_size)
     }
 
@@ -497,6 +535,7 @@ impl TranslatorSession {
         width: u32,
         height: u32,
     ) -> Result<Vec<crate::ocr::DetectedTextBox>, TranslatorError> {
+        let _priority = BackgroundPriority::enter();
         let snap = self.snapshot();
         let ppocr = self.ppocr(&snap)?;
         crate::ocr_runtime::detect_boxes_from_still(&ppocr, still, width, height)
@@ -517,6 +556,7 @@ impl TranslatorSession {
         background_mode: BackgroundMode,
         detection: Option<Vec<crate::ocr::DetectedTextBox>>,
     ) -> Result<crate::ocr::RecognizedImageOverlay, TranslatorError> {
+        let _priority = BackgroundPriority::enter();
         let snap = self.snapshot();
         let tgt = LanguageCode::from(target_code);
         let ppocr = self.ppocr(&snap)?;
@@ -556,6 +596,7 @@ impl TranslatorSession {
         height: u32,
         max_image_size: u32,
     ) -> Result<Vec<crate::ocr::DetectedTextBox>, TranslatorError> {
+        let _priority = BackgroundPriority::enter();
         let snap = self.snapshot();
         let ppocr = self.ppocr(&snap)?;
         crate::ocr_runtime::detect_image_boxes_ppocr(
@@ -573,6 +614,7 @@ impl TranslatorSession {
         source_code: &str,
         target_code: &str,
     ) -> Result<PreparedImageOverlay, TranslatorError> {
+        let _priority = BackgroundPriority::enter();
         #[cfg(feature = "ppocr")]
         {
             let snap = self.snapshot();
@@ -608,6 +650,7 @@ impl TranslatorSession {
             Feature::Core => Some(plan_language_install(&snap, &code)),
             Feature::Dictionary => plan_dictionary_download(&snap, &code),
             Feature::Tts => plan_tts_download(&snap, &code, selected_tts_pack_id),
+            Feature::Asr => plan_asr_download(&snap, &code),
         }
     }
 
@@ -694,6 +737,7 @@ impl TranslatorSession {
                 self.clear_speech_cache();
                 plan_delete_tts(&snap, &code)
             }
+            Feature::Asr => plan_delete_asr(&snap, &code),
         }
     }
 
@@ -729,6 +773,51 @@ impl TranslatorSession {
         plan_delete_tts_pack(&snap, pack_id)
     }
 
+    pub fn cpu_topology(&self) -> &CpuTopology {
+        &self.cpu
+    }
+
+    /// Applies to every model that splits its layers across threads: TTS
+    /// voices, the OCR detector and classifiers, and document alignment.
+    pub fn set_inference_threads(&self, threads: InferenceThreads) {
+        let threads = threads.resolve(&self.cpu);
+        *self
+            .inference_threads
+            .lock()
+            .expect("inference threads lock poisoned") = threads;
+        #[cfg(feature = "tts")]
+        self.tts
+            .lock()
+            .expect("tts engine lock poisoned")
+            .set_inference_threads(threads);
+        #[cfg(feature = "ppocr")]
+        self.ocr
+            .lock()
+            .expect("ocr engine lock poisoned")
+            .set_inference_threads(threads);
+        #[cfg(feature = "doc-align")]
+        self.doc_align
+            .lock()
+            .expect("doc-align engine lock poisoned")
+            .set_inference_threads(threads);
+    }
+
+    /// Measures int8 throughput with the thread count and cores models load
+    /// with, so the result predicts their speed on this device.
+    pub fn probe_inference_cpu(&self) -> std::io::Result<crate::cpu_probe::DotProbe> {
+        let _priority = BackgroundPriority::enter();
+        let threads = *self
+            .inference_threads
+            .lock()
+            .expect("inference threads lock poisoned");
+        let probe = crate::cpu_probe::probe_int8_dot(&self.cpu.fastest_core_ids(threads), threads)?;
+        log::info!(
+            "inference cpu probe: threads={threads} topology={} result={probe:?}",
+            self.cpu
+        );
+        Ok(probe)
+    }
+
     #[cfg(feature = "tts")]
     fn clear_speech_cache(&self) {
         self.tts.lock().expect("tts engine lock poisoned").clear();
@@ -740,6 +829,11 @@ impl TranslatorSession {
         match feature {
             Feature::Core => snap.catalog.translation_size_bytes_for_language(&code),
             Feature::Tts => snap.catalog.tts_size_bytes_for_language(&code),
+            Feature::Asr => snap
+                .catalog
+                .asr_pack_id_for_language(&code)
+                .map(|pack_id| snap.catalog.pack_size_bytes(pack_id))
+                .unwrap_or(0),
             Feature::Dictionary => snap
                 .catalog
                 .language_by_code(&code)
@@ -791,6 +885,7 @@ impl TranslatorSession {
 
     #[cfg(feature = "tts")]
     pub fn warm_tts_model(&self, language_code: &str) -> Result<(), TranslatorError> {
+        let _priority = BackgroundPriority::enter();
         self.tts
             .lock()
             .expect("tts engine lock poisoned")
@@ -827,6 +922,7 @@ impl TranslatorSession {
         is_phonemes: bool,
         pack_id: Option<&str>,
     ) -> Result<PcmAudio, TranslatorError> {
+        let _priority = BackgroundPriority::enter();
         self.tts
             .lock()
             .expect("tts engine lock poisoned")
@@ -839,6 +935,92 @@ impl TranslatorSession {
                 is_phonemes,
                 pack_id,
             )
+    }
+
+    #[cfg(feature = "asr")]
+    fn installed_asr_files(
+        &self,
+        language_code: &LanguageCode,
+    ) -> Result<ResolvedAsrFiles, TranslatorError> {
+        resolve_asr_files(&self.snapshot(), language_code).ok_or_else(|| {
+            TranslatorError::missing_asset(format!(
+                "no speech recognition installed for {}",
+                language_code.as_str()
+            ))
+        })
+    }
+
+    #[cfg(feature = "asr")]
+    fn speech_model(&self, files: ResolvedAsrFiles) -> SpeechModel {
+        let snap = self.snapshot();
+        let base = std::path::Path::new(&snap.base_dir);
+        match files.engine {
+            AsrEngine::TinyAsr => SpeechModel {
+                recognizer: base.join(files.model_install_path),
+                vad: base.join(files.vad_install_path),
+                language: files.model_language,
+            },
+        }
+    }
+
+    #[cfg(feature = "asr")]
+    fn transcribe_live(
+        &self,
+        spoken: SpokenLanguage,
+        listener: Arc<dyn TranscriptionListener>,
+    ) -> LiveTranscription {
+        let threads = *self
+            .inference_threads
+            .lock()
+            .expect("inference threads lock poisoned");
+        LiveTranscription::start(spoken, threads, listener)
+    }
+
+    #[cfg(feature = "asr")]
+    pub fn start_transcription(
+        &self,
+        language_code: &str,
+        listener: Arc<dyn TranscriptionListener>,
+    ) -> Result<LiveTranscription, TranslatorError> {
+        let files = self.installed_asr_files(&LanguageCode::from(language_code))?;
+        let model = self.speech_model(files);
+        Ok(self.transcribe_live(SpokenLanguage::Known(model), listener))
+    }
+
+    /// Listens for which of `first` and `others` is spoken; the listener hears it before any words.
+    /// `first` wins over other candidates that share its spoken language.
+    #[cfg(feature = "asr")]
+    pub fn start_transcription_detecting(
+        &self,
+        first: &str,
+        others: &[String],
+        listener: Arc<dyn TranscriptionListener>,
+    ) -> Result<LiveTranscription, TranslatorError> {
+        let first_files = self.installed_asr_files(&LanguageCode::from(first))?;
+        let snap = self.snapshot();
+        let base = std::path::Path::new(&snap.base_dir);
+        let identifier = base.join(&first_files.language_identifier_install_path);
+        let vad = base.join(&first_files.vad_install_path);
+        let others = others
+            .iter()
+            .map(|code| {
+                let files = self.installed_asr_files(&LanguageCode::from(code.as_str()))?;
+                Ok((code.clone(), files))
+            })
+            .collect::<Result<Vec<_>, TranslatorError>>()?;
+        let candidates = std::iter::once((first.to_string(), first_files))
+            .chain(others)
+            .map(|(language_code, files)| SpeechCandidate {
+                language_code,
+                model: self.speech_model(files),
+            })
+            .collect();
+        let detection = LanguageDetection {
+            identifier,
+            vad,
+            candidates,
+        };
+        Ok(self.transcribe_live(SpokenLanguage::Detect(detection), listener))
     }
 
     pub fn transliterate(&self, text: &str, language_code: &str) -> Option<String> {
@@ -878,6 +1060,7 @@ impl TranslatorSession {
         width: u32,
         height: u32,
     ) -> Result<Option<DocumentDetection>, TranslatorError> {
+        let _priority = BackgroundPriority::enter();
         self.doc_align
             .lock()
             .expect("doc-align engine lock poisoned")
@@ -895,6 +1078,7 @@ impl TranslatorSession {
         out_height: Option<u32>,
         postprocess: bool,
     ) -> Result<WarpedImageRgba, TranslatorError> {
+        let _priority = BackgroundPriority::enter();
         let (default_w, default_h) = crate::doc_align::suggested_output_dims(quad);
         let out_w = out_width.unwrap_or(default_w);
         let out_h = out_height.unwrap_or(default_h);
@@ -916,6 +1100,7 @@ impl translator_live::live_session::LiveRecognizer for TranslatorSession {
         source_selection: &OcrSourceSelection,
         canonical_quadrant: Option<crate::coords::Quadrant>,
     ) -> Result<Vec<crate::ocr::RecognizedTextLine>, String> {
+        let _priority = BackgroundPriority::enter();
         let snap = self.snapshot();
         let ppocr = self.ppocr(&snap).map_err(|e| format!("{e:?}"))?;
         let script = match source_selection {
@@ -984,9 +1169,9 @@ impl translator_live::live_session::LiveOcrHost for TranslatorSession {
     }
 
     fn available_language_codes(&self) -> Vec<LanguageCode> {
-        self.language_rows()
+        self.installed_languages()
             .into_iter()
-            .map(|row| LanguageCode::from(row.language.code.as_str()))
+            .map(|language| language.code)
             .collect()
     }
 }

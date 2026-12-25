@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,7 +12,7 @@ use imageproc::point::Point;
 use rayon::ThreadPool;
 use rayon::prelude::*;
 
-use crate::mnn_inference::MnnSession;
+use crate::mnn_inference::{MnnSession, Threading};
 use translator_core::api::{TranslatorError, TranslatorErrorKind};
 use translator_core::catalog::PpocrScript;
 
@@ -253,7 +254,10 @@ impl PpocrInkModel {
         let n = rayon::current_num_threads().clamp(1, 8);
         let mut sessions = Vec::with_capacity(n);
         for _ in 0..n {
-            sessions.push(Mutex::new(MnnSession::load_conv(model_path, 1)?));
+            sessions.push(Mutex::new(MnnSession::load_conv(
+                model_path,
+                Threading::Single,
+            )?));
         }
         Ok(Self { sessions })
     }
@@ -501,18 +505,19 @@ impl PpocrEngine {
         classifier_path: Option<&Path>,
         textline_orientation_path: Option<&Path>,
         recognizer_specs: Vec<PpocrRecognizerSpec>,
-        det_intra_threads: usize,
+        inference_threads: NonZeroUsize,
         ink_path: Option<&Path>,
     ) -> Result<Self, TranslatorError> {
+        let pinned = Threading::Pinned(inference_threads);
         // Det is one big graph and benefits from intra-session threading. Rec models are loaded
         // lazily per script so auto mode can route strips to multiple scripts without
         // constructing every recognizer up front.
-        let detector = PpocrDetector::load(det_path, det_intra_threads)?;
+        let detector = PpocrDetector::load(det_path, pinned)?;
         let classifier = classifier_path
-            .map(PpocrScriptClassifier::load)
+            .map(|path| PpocrScriptClassifier::load(path, pinned))
             .transpose()?;
         let textline_orientation = textline_orientation_path
-            .map(PpocrTextlineOrientationClassifier::load)
+            .map(|path| PpocrTextlineOrientationClassifier::load(path, pinned))
             .transpose()?;
         let recognizers = recognizer_specs
             .into_iter()
@@ -1428,8 +1433,10 @@ fn log_text_preview(text: &str) -> String {
 
 fn normalize_rec_text_for_script(script: PpocrScript, text: String) -> String {
     match script {
+        // Every recognizer reads Latin alongside its own script, but only the Cyrillic ones can
+        // emit a Latin/Cyrillic twin in the wrong script.
         PpocrScript::Cyrillic | PpocrScript::Eslav => {
-            translator_core::script_normalize::repair_cyrillic_word_mixing(&text)
+            translator_core::script_normalize::repair_latin_cyrillic_confusables(&text)
         }
         _ => text,
     }
@@ -1501,6 +1508,11 @@ fn pulc_strip_eligible(
         && crop.width() >= PULC_MIN_STRIP_WIDTH
         && crop.height() >= PULC_MIN_STRIP_HEIGHT
         && crop_area >= PULC_MIN_STRIP_AREA
+        // PULC resizes to a fixed 2:1 input, so a narrower strip is stretched sideways into
+        // shapes it never trained on; those are where its confident wrong labels (icons as
+        // `chinese`) come from, and one such label defeats page-level routing.
+        && u64::from(crop.width()) * u64::from(PULC_HEIGHT)
+            >= u64::from(crop.height()) * u64::from(PULC_WIDTH)
 }
 
 fn crop_dynamic(image: &DynamicImage, rect: &PpocrRect) -> DynamicImage {
@@ -1833,8 +1845,8 @@ struct DetBox {
 }
 
 impl PpocrDetector {
-    fn load(model_path: &Path, intra_threads: usize) -> Result<Self, TranslatorError> {
-        let session = MnnSession::load(model_path, intra_threads)?;
+    fn load(model_path: &Path, threading: Threading) -> Result<Self, TranslatorError> {
+        let session = MnnSession::load(model_path, threading)?;
         let probe = vec![0.0f32; 3 * 64 * 64];
         let (_, out_shape) = session.run(&probe, &[1, 3, 64, 64])?;
         if out_shape.len() < 4 {
@@ -2010,8 +2022,8 @@ impl PpocrDetector {
 }
 
 impl PpocrScriptClassifier {
-    fn load(model_path: &Path) -> Result<Self, TranslatorError> {
-        let session = MnnSession::load(model_path, 4)?;
+    fn load(model_path: &Path, threading: Threading) -> Result<Self, TranslatorError> {
+        let session = MnnSession::load(model_path, threading)?;
         Ok(Self { session })
     }
 
@@ -2045,8 +2057,8 @@ impl PpocrScriptClassifier {
 }
 
 impl PpocrTextlineOrientationClassifier {
-    fn load(model_path: &Path) -> Result<Self, TranslatorError> {
-        let session = MnnSession::load(model_path, 4)?;
+    fn load(model_path: &Path, threading: Threading) -> Result<Self, TranslatorError> {
+        let session = MnnSession::load(model_path, threading)?;
         Ok(Self { session })
     }
 
@@ -2511,7 +2523,7 @@ impl PpocrRecognizer {
     fn load(model_path: &Path, keys_path: &Path) -> Result<Self, TranslatorError> {
         let mut sessions = Vec::with_capacity(REC_PARALLELISM);
         for _ in 0..REC_PARALLELISM {
-            sessions.push(Mutex::new(MnnSession::load(model_path, 1)?));
+            sessions.push(Mutex::new(MnnSession::load(model_path, Threading::Single)?));
         }
         let charset = load_charset(keys_path)?;
         let pool = rayon::ThreadPoolBuilder::new()
@@ -3784,7 +3796,44 @@ fn bilinear_rgb(img: &RgbImage, x: f32, y: f32) -> Rgb<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{contour_strip_warp, eval_quadratic, oriented_boxes_from_contour};
+    use super::{
+        contour_strip_warp, eval_quadratic, oriented_boxes_from_contour, pulc_strip_eligible,
+    };
+
+    fn strip_box(width: u32, height: u32) -> translator_core::ocr::DetectedTextBox {
+        let oriented = translator_core::ocr::OrientedRect {
+            cx: width as f32 / 2.0,
+            cy: height as f32 / 2.0,
+            width: width as f32,
+            height: height as f32,
+            angle_radians: 0.0,
+        };
+        translator_core::ocr::DetectedTextBox {
+            rect: translator_core::ocr::Rect {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            },
+            oriented_box: oriented,
+            tight_box: oriented,
+            contour: Vec::new(),
+            score: 1.0,
+        }
+    }
+
+    #[test]
+    fn pulc_skips_strips_narrower_than_its_input_aspect() {
+        let image_area = 1000.0 * 1000.0;
+        let eligible = |width: u32, height: u32| {
+            let crop = image::DynamicImage::new_rgb8(width, height);
+            pulc_strip_eligible(&strip_box(width, height), &crop, image_area)
+        };
+        assert!(!eligible(60, 60), "square icon");
+        assert!(!eligible(78, 40), "just under 2:1");
+        assert!(eligible(80, 40), "exactly 2:1");
+        assert!(eligible(600, 40), "text line");
+    }
 
     /// Closed-polygon contour of a curved text band: a centerline that bows by
     /// `bow` pixels (parabolic, minimum at the centre) across width `w`, with a

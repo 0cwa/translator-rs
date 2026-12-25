@@ -42,7 +42,11 @@ fn plan_filters_present_files_and_discard_removes_only_onnx() {
         ]"#,
     );
     let catalog = parse_and_validate_catalog(&json).unwrap();
-    let session = TranslatorSession::from_catalog(catalog, dir.to_string_lossy().into_owned());
+    let session = TranslatorSession::from_catalog(
+        catalog,
+        dir.to_string_lossy().into_owned(),
+        translator::cpu::read_cpu_topology().expect("read cpu topology"),
+    );
 
     let jobs = session.plan_migration();
     assert_eq!(jobs.len(), 2);
@@ -85,8 +89,11 @@ fn delete_and_migration_discard_reject_linked_parents_before_mutation() {
     fs::write(dir.join("outside/file"), b"outside").unwrap();
     symlink(dir.join("outside"), dir.join("base/link")).unwrap();
     let catalog = parse_and_validate_catalog(&catalog_json("[]")).unwrap();
-    let session =
-        TranslatorSession::from_catalog(catalog, dir.join("base").to_string_lossy().into_owned());
+    let session = TranslatorSession::from_catalog(
+        catalog,
+        dir.join("base").to_string_lossy().into_owned(),
+        translator::cpu::read_cpu_topology().expect("read cpu topology"),
+    );
     session.apply_delete_plan(&DeletePlan {
         file_paths: vec!["keep".into(), "link/file".into()],
         directory_paths: vec![],
@@ -135,7 +142,11 @@ fn commit_rejects_replaced_root_before_mutation() {
     fs::create_dir(&base).unwrap();
     fs::write(base.join("old"), b"old").unwrap();
     let catalog = parse_and_validate_catalog(&catalog_json("[]")).unwrap();
-    let session = TranslatorSession::from_catalog(catalog, base.to_string_lossy().into_owned());
+    let session = TranslatorSession::from_catalog(
+        catalog,
+        base.to_string_lossy().into_owned(),
+        translator::cpu::read_cpu_topology().expect("read cpu topology"),
+    );
     let task = DownloadTask {
         pack_id: "p".into(),
         install_path: "new".into(),

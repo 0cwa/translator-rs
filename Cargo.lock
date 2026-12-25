@@ -693,7 +693,7 @@ dependencies = [
 [[package]]
 name = "espeak-rs"
 version = "0.1.9"
-source = "git+https://github.com/DavidVentura/piper-rs#60b8daea72e8bd606086035d68a7ad7edd4a9fca"
+source = "git+https://github.com/DavidVentura/piper-rs#5f9ee7d41cf5b25de7ce3f8394621b980b012918"
 dependencies = [
  "espeak-rs-sys",
 ]
@@ -701,7 +701,7 @@ dependencies = [
 [[package]]
 name = "espeak-rs-sys"
 version = "0.1.9"
-source = "git+https://github.com/DavidVentura/piper-rs#60b8daea72e8bd606086035d68a7ad7edd4a9fca"
+source = "git+https://github.com/DavidVentura/piper-rs#5f9ee7d41cf5b25de7ce3f8394621b980b012918"
 dependencies = [
  "bindgen 0.69.5",
  "cmake",
@@ -1813,7 +1813,7 @@ dependencies = [
 [[package]]
 name = "mnn-sys"
 version = "0.1.0"
-source = "git+https://github.com/DavidVentura/mnn-sys#9c0d4527d5755de37affc5dd1517cf10073844ad"
+source = "git+https://github.com/DavidVentura/mnn-sys#5d3e91767edaa1198776881cfc379556e7520a54"
 dependencies = [
  "bindgen 0.69.5",
  "cc",
@@ -2268,7 +2268,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 [[package]]
 name = "piper-rs"
 version = "0.1.9"
-source = "git+https://github.com/DavidVentura/piper-rs#60b8daea72e8bd606086035d68a7ad7edd4a9fca"
+source = "git+https://github.com/DavidVentura/piper-rs#5f9ee7d41cf5b25de7ce3f8394621b980b012918"
 dependencies = [
  "espeak-rs",
  "fst",
@@ -3148,6 +3148,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyasr"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "535bb570b41437c9e33f180bcd2a36182c0c6a312b115cfb6cdaa7f48ab85a22"
+
+[[package]]
 name = "tinystr"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3229,6 +3235,7 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "env_logger",
+ "flate2",
  "glow",
  "image",
  "imageproc",
@@ -3249,6 +3256,7 @@ dependencies = [
  "subsetter",
  "toml 0.8.23",
  "translator-align",
+ "translator-asr",
  "translator-convert",
  "translator-core",
  "translator-dictionary",
@@ -3283,6 +3291,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "translator-asr"
+version = "0.1.0"
+dependencies = [
+ "tinyasr",
+ "translator-core",
+ "uniffi",
+]
+
+[[package]]
 name = "translator-convert"
 version = "0.1.0"
 dependencies = [
@@ -3293,6 +3310,7 @@ dependencies = [
 name = "translator-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "log",
  "rustix 1.1.4",
  "serde",
@@ -3430,6 +3448,7 @@ name = "translator-translate"
 version = "0.1.0"
 dependencies = [
  "cld2",
+ "encoding_rs",
  "html5ever",
  "log",
  "markup5ever",
@@ -3458,6 +3477,7 @@ name = "translator-tts"
 version = "0.1.0"
 dependencies = [
  "log",
+ "mnn-sys",
  "piper-rs",
  "translator-core",
  "translator-transliterate",
